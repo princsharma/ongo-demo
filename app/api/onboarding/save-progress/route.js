@@ -1,0 +1,91 @@
+// app/api/onboarding/save-progress/route.js
+//
+// Called by the onboarding form after the user advances past any screen
+// beyond email capture. The client passes its Firebase ID token in the
+// Authorization header; we verify it, then merge the latest form snapshot
+// into users/{uid}.
+//
+// Why a server route (vs writing directly from the client to Firestore via
+// the web SDK)?
+//   - Single source of truth for field whitelisting / projection
+//   - Hides the Firestore schema from the client (we can change it freely)
+//   - Lets us add server-side validation, logging, downstream side-effects
+//     (CRM sync, analytics, etc.) without touching the client
+//
+// Request body:
+//   { form: { ...full form state... }, currentStep: "s21", status?: "onboarded" }
+//
+// Response:
+//   { success: true }
+
+import {
+  DEFAULT_ORG_SLUG,
+  normalizeOrgSlug,
+  projectFormToUserFields,
+  upsertUser,
+} from "@/services/firebase/users";
+import { fail, ok, withAuth } from "@/lib/api";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export const POST = withAuth(async (request, _ctx, { decoded }) => {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const form = body.form && typeof body.form === "object" ? body.form : {};
+    const currentStep =
+      typeof body.currentStep === "string" ? body.currentStep : undefined;
+    const status = body.status === "onboarded" ? "onboarded" : undefined;
+    // Portal that the user signed up under. Only honored on FIRST save
+    // (i.e. doc creation) — subsequent calls can't move a user between
+    // portals because upsertUser strips orgSlug from update payloads.
+    const orgSlug = normalizeOrgSlug(body.orgSlug || DEFAULT_ORG_SLUG);
+
+    // eslint-disable-next-line no-console
+    console.log(
+      `\n[save-progress] received from uid=${decoded.uid} (screen=${currentStep}${status ? `, status=${status}` : ""})`,
+    );
+    // eslint-disable-next-line no-console
+    console.log("[save-progress] raw form fields:", form);
+
+    const projected = projectFormToUserFields(form);
+    const writePayload = {
+      ...projected,
+      // orgSlug is only honored at doc-creation by upsertUser. Including
+      // it on every call is safe (updates strip it defensively) and means
+      // a brand-new user gets the right tenant stamped on first write.
+      orgSlug,
+      ...(currentStep ? { currentStep } : {}),
+      ...(status ? { status } : {}),
+      ...(form.consentH !== undefined ? { consentHIPAA: !!form.consentH } : {}),
+      ...(form.consentT !== undefined ? { consentTelehealth: !!form.consentT } : {}),
+      // Mirror the email_verified claim from the verified ID token so the
+      // dashboard can react without a fresh Auth round-trip. The token is
+      // server-verified above, so this value is trustworthy.
+      emailVerified: !!decoded.email_verified,
+    };
+
+    // eslint-disable-next-line no-console
+    console.log("[save-progress] writing to Firestore users/" + decoded.uid + ":", {
+      topLevel: Object.fromEntries(
+        Object.entries(writePayload).filter(([k]) => k !== "formSnapshot"),
+      ),
+      onboardingNested: writePayload.formSnapshot || {},
+    });
+
+    const result = await upsertUser(decoded.uid, writePayload);
+
+    // eslint-disable-next-line no-console
+    console.log(
+      `[save-progress] ${result.created ? "CREATED new" : "UPDATED existing"} users/${decoded.uid}\n`,
+    );
+
+    return ok();
+  } catch (err) {
+    // Don't leak the underlying error to the client — onboarding sees a
+    // generic message and the actual cause is in server logs.
+    // eslint-disable-next-line no-console
+    console.error("[save-progress] error:", err);
+    return fail("Could not save your progress.", 500);
+  }
+});
